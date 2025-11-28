@@ -1,0 +1,784 @@
+#Step 1
+pip install gradio diffusers
+
+
+#step 2
+import torch
+import os
+import gradio as gr
+from diffusers import StableDiffusionPipeline, DDIMScheduler
+from diffusers.models import UNet2DConditionModel
+from PIL import Image
+import numpy as np
+import hashlib
+import json
+from pathlib import Path
+import tempfile
+import time
+
+# Set seed for reproducibility
+def set_seed(seed):
+    torch.manual_seed(seed)
+    torch.cuda.manual_seed_all(seed)
+    return seed
+
+# Setup device
+device = "cuda" if torch.cuda.is_available() else "cpu"
+print(f"Using device: {device}")
+
+# Global variables for model paths
+SD_1_5_MODEL_ID = "sd-legacy/stable-diffusion-v1-5"
+SD_2_1_MODEL_ID = "stabilityai/stable-diffusion-2-1"
+FINETUNED_UNET_PATH = "/kaggle/input/sd-rplan-finetuned/pytorch/default/1"  # Change to your model path
+LORA_PATH = "maria26/Floor_Plan_LoRA"  # LoRA weights path
+
+# User management system
+USER_DB_PATH = "users.json"
+
+# Global pipeline storage
+pipelines = {
+    "sd_1_5_lora": None,
+    "sd_2_1_unet": None
+}
+
+# Global storage for the last generated images
+last_generated_images = []
+
+# User management functions
+def initialize_user_db():
+    """Initialize the user database if it doesn't exist."""
+    if not Path(USER_DB_PATH).exists():
+        default_users = {
+            "admin": {
+                "password": hash_password("admin123"),  # Default admin credentials
+                "security_question": "What is your favorite color?",
+                "security_answer": hash_answer("blue")
+            }
+        }
+        with open(USER_DB_PATH, 'w') as f:
+            json.dump(default_users, f)
+        print(f"Created user database with default admin user")
+    else:
+        # Update existing database to new format if needed
+        try:
+            with open(USER_DB_PATH, 'r') as f:
+                users = json.load(f)
+
+            # Check if any user has the old format (just password hash)
+            updated = False
+            for username, data in users.items():
+                if isinstance(data, str):
+                    # Convert to new format
+                    users[username] = {
+                        "password": data,
+                        "security_question": "What is your favorite color?",
+                        "security_answer": hash_answer("blue")  # Default answer
+                    }
+                    updated = True
+
+            if updated:
+                with open(USER_DB_PATH, 'w') as f:
+                    json.dump(users, f)
+                print("Updated user database to new format")
+            else:
+                print("User database already in correct format")
+        except Exception as e:
+            print(f"Error updating user database: {e}")
+
+def hash_password(password):
+    """Hash a password for storing."""
+    return hashlib.sha256(password.encode()).hexdigest()
+
+def hash_answer(answer):
+    """Hash a security answer for storing."""
+    return hashlib.sha256(answer.lower().strip().encode()).hexdigest()
+
+def load_users():
+    """Load the user database."""
+    try:
+        with open(USER_DB_PATH, 'r') as f:
+            return json.load(f)
+    except (FileNotFoundError, json.JSONDecodeError):
+        # If file doesn't exist or is invalid, create a new one
+        initialize_user_db()
+        with open(USER_DB_PATH, 'r') as f:
+            return json.load(f)
+
+def save_users(users):
+    """Save the user database."""
+    with open(USER_DB_PATH, 'w') as f:
+        json.dump(users, f)
+
+def authenticate(username, password):
+    """Authenticate a user."""
+    users = load_users()
+    hashed_pwd = hash_password(password)
+
+    if username in users:
+        user_data = users[username]
+        if isinstance(user_data, dict):
+            # New format
+            if user_data["password"] == hashed_pwd:
+                return True, f"Welcome, {username}!"
+        else:
+            # Old format
+            if user_data == hashed_pwd:
+                return True, f"Welcome, {username}!"
+
+    return False, "Invalid username or password."
+
+def register_user(username, password, security_question, security_answer):
+    """Register a new user with security question."""
+    users = load_users()
+
+    # Check if username already exists
+    if username in users:
+        return False, "Username already exists"
+
+    # Add new user to database with security question
+    users[username] = {
+        "password": hash_password(password),
+        "security_question": security_question,
+        "security_answer": hash_answer(security_answer)
+    }
+
+    save_users(users)
+    return True, f"User {username} registered successfully"
+
+def check_security_answer(username, answer):
+    """Check if the security answer is correct."""
+    users = load_users()
+
+    if username not in users:
+        return False, "Username does not exist"
+
+    user_data = users[username]
+    if isinstance(user_data, dict) and "security_answer" in user_data:
+        if user_data["security_answer"] == hash_answer(answer):
+            return True, "Security answer verified"
+        else:
+            return False, "Incorrect security answer"
+    else:
+        return False, "User account does not have security information"
+
+def reset_password(username, new_password):
+    """Reset a user's password after security verification."""
+    users = load_users()
+
+    if username not in users:
+        return False, "Username does not exist"
+
+    # Update password
+    if isinstance(users[username], dict):
+        users[username]["password"] = hash_password(new_password)
+    else:
+        # Convert old format to new format
+        users[username] = {
+            "password": hash_password(new_password),
+            "security_question": "What is your favorite color?",
+            "security_answer": hash_answer("blue")  # Default answer
+        }
+
+    save_users(users)
+    return True, "Password reset successfully"
+
+def get_security_question(username):
+    """Get the security question for a user."""
+    users = load_users()
+
+    if username not in users:
+        return None, "Username does not exist"
+
+    user_data = users[username]
+    if isinstance(user_data, dict) and "security_question" in user_data:
+        return user_data["security_question"], "Security question retrieved"
+    else:
+        return "What is your favorite color?", "Default security question retrieved"
+
+# Load SD 1.5 with LoRA weights
+def load_sd_1_5_lora():
+    print("Loading Stable Diffusion 1.5 with LoRA weights...")
+
+    # Load the pipeline directly from Hugging Face
+    pipeline = StableDiffusionPipeline.from_pretrained(
+        SD_1_5_MODEL_ID,
+        torch_dtype=torch.float16,
+        safety_checker=None,
+        requires_safety_checker=False
+    )
+
+    # Try to load LoRA weights if available
+    try:
+        pipeline.load_lora_weights(LORA_PATH)
+        print("LoRA weights loaded successfully")
+    except Exception as e:
+        print(f"Could not load LoRA weights: {e}")
+
+    # Move to GPU
+    pipeline = pipeline.to(device)
+
+    # Set scheduler to DDIM for better quality
+    pipeline.scheduler = DDIMScheduler.from_config(pipeline.scheduler.config)
+
+    # Enable memory optimizations
+    pipeline.enable_attention_slicing()
+    if hasattr(pipeline, 'enable_vae_slicing'):
+        pipeline.enable_vae_slicing()
+
+    print("Stable Diffusion 1.5 with LoRA loaded successfully")
+    return pipeline
+
+# Load SD 2.1 with finetuned UNet
+def load_sd_2_1_unet():
+    print("Loading Stable Diffusion 2.1 with finetuned UNet...")
+
+    # Load the original stable diffusion pipeline
+    pipeline = StableDiffusionPipeline.from_pretrained(
+        SD_2_1_MODEL_ID,
+        torch_dtype=torch.float16
+    )
+
+    # Replace the UNet component with the fine-tuned model
+    try:
+        pipeline.unet = UNet2DConditionModel.from_pretrained(
+            FINETUNED_UNET_PATH,
+            torch_dtype=torch.float16,
+            use_safetensors=True
+        )
+        print("Finetuned UNet loaded successfully")
+    except Exception as e:
+        print(f"Error loading finetuned UNet: {e}")
+
+    # Move pipeline to device
+    pipeline = pipeline.to(device)
+
+    # Enable memory optimizations
+    pipeline.enable_attention_slicing()
+    if hasattr(pipeline, 'enable_vae_slicing'):
+        pipeline.enable_vae_slicing()
+
+    print("Stable Diffusion 2.1 with finetuned UNet loaded successfully")
+    return pipeline
+
+# Get or load the requested model
+def get_pipeline(model_choice):
+    if model_choice == "SD 1.5 + LoRA" and pipelines["sd_1_5_lora"] is None:
+        pipelines["sd_1_5_lora"] = load_sd_1_5_lora()
+    elif model_choice == "SD 2.1 + Finetuned UNet" and pipelines["sd_2_1_unet"] is None:
+        pipelines["sd_2_1_unet"] = load_sd_2_1_unet()
+
+    return pipelines["sd_1_5_lora"] if model_choice == "SD 1.5 + LoRA" else pipelines["sd_2_1_unet"]
+
+# Build structured prompt from user inputs
+def build_structured_prompt(
+    floor_plan_type, num_bedrooms, num_bathrooms,
+    additional_rooms, custom_prompt, style_modifier
+):
+    # Construct prompt based on user inputs
+    base_prompt = f"{floor_plan_type} floor plan with {num_bedrooms} bedroom"
+    base_prompt += "s" if num_bedrooms > 1 else ""
+    base_prompt += f", {num_bathrooms} bathroom"
+    base_prompt += "s" if num_bathrooms > 1 else ""
+
+    if additional_rooms:
+        base_prompt += f", {additional_rooms}"
+
+    if custom_prompt:
+        base_prompt += f", {custom_prompt}"
+
+    if style_modifier:
+        base_prompt += f", {style_modifier} style"
+
+    # Add theme settings to ensure consistent color-coding
+    color_requirements = "2D FLOOR PLAN, COLORFUL VISUALIZATION, VIBRANT COLOR-CODED ROOMS"
+
+    # Additional descriptors for better results
+    additional_descriptors = [
+        "multi-colored floor plan",
+        "each room has distinct color fill",
+        "labeled rooms",
+        "room names inside",
+        "architectural drawing"
+    ]
+
+    # Combine descriptors
+    descriptors_text = ", ".join(additional_descriptors)
+
+    # Final prompt
+    final_prompt = f"{base_prompt}, {color_requirements}, {descriptors_text}, use bright contrasting colors, detailed, high-quality"
+
+    return final_prompt
+
+# Function to save images in JPEG format
+def save_images_as_jpeg(images, floor_plan_type, style_modifier):
+    """Save images in JPEG format and return file paths"""
+    global last_generated_images
+    last_generated_images = []  # Clear the previous list
+    saved_paths = []
+
+    # Create a temporary directory to store images
+    os.makedirs("floor_plans", exist_ok=True)
+
+    for i, img in enumerate(images):
+        # Generate a unique filename
+        timestamp = int(time.time())
+        filename = f"floor_plans/{floor_plan_type}_{style_modifier}_{timestamp}_{i+1}.jpg"
+
+        # Save as JPEG with high quality
+        img.save(filename, "JPEG", quality=95)
+        saved_paths.append(filename)
+        last_generated_images.append(filename)  # Store for later download
+
+    return saved_paths
+
+# Generate floor plan function
+def generate_floorplan(
+    model_choice,
+    floor_plan_type,
+    num_bedrooms,
+    num_bathrooms,
+    additional_rooms,
+    custom_prompt,
+    style_modifier,
+    num_images=1,
+    seed=42,
+    steps=50,
+    guidance_scale=7.5,
+    width=768,
+    height=768,
+):
+    # Get the appropriate pipeline
+    pipe = get_pipeline(model_choice)
+
+    if pipe is None:
+        return [Image.new('RGB', (512, 512), color='white')], "Error: Model not loaded", []
+
+    # Set seed for reproducibility
+    generator = torch.Generator(device=device).manual_seed(seed)
+
+    # Build structured prompt
+    final_prompt = build_structured_prompt(
+        floor_plan_type, num_bedrooms, num_bathrooms,
+        additional_rooms, custom_prompt, style_modifier
+    )
+
+    # Negative prompt to avoid unwanted elements
+    negative_prompt = "monochrome, black and white, grayscale, single color, two-tone, monotone, blueprint style, sketchy, outline only, low quality, draft, exterior view, 3D rendering, photograph, perspective view, elevation drawing, house exterior, blurry, bad quality, distorted, unrealistic proportions, confusing layout, unlabeled rooms, missing labels, exterior photograph"
+
+    print(f"Generating with prompt: {final_prompt}")
+    print(f"Using model: {model_choice}")
+
+    try:
+        # Generate images
+        result = pipe(
+            prompt=final_prompt,
+            negative_prompt=negative_prompt,
+            num_inference_steps=steps,
+            guidance_scale=guidance_scale,
+            num_images_per_prompt=num_images,
+            generator=generator,
+            width=width,
+            height=height
+        )
+
+        # Save images as JPEG
+        saved_paths = save_images_as_jpeg(result.images, floor_plan_type, style_modifier)
+
+        model_info = f"Model: {model_choice}\nSeed: {seed}\nSteps: {steps}\nGuidance Scale: {guidance_scale}"
+        return result.images, f"Generated {num_images} floor plan(s) with {model_info}", saved_paths
+
+    except Exception as e:
+        error_message = f"Error generating images: {str(e)}"
+        print(error_message)
+        return [Image.new('RGB', (512, 512), color='white')], error_message, []
+
+# Function to handle downloading the selected image
+def download_image(evt: gr.SelectData):
+    """Return the path of the selected image for download"""
+    global last_generated_images
+    if evt.index < len(last_generated_images):
+        return last_generated_images[evt.index]
+    return None
+
+# Define the floor plan generator interface
+def create_floor_plan_interface():
+    with gr.Blocks(title="Architech AI", theme=gr.themes.Soft()) as interface:
+        gr.Markdown("# Architech AI")
+        gr.Markdown("Generate architectural floor plans using fine-tuned Stable Diffusion models.")
+
+        with gr.Row():
+            with gr.Column(scale=2):
+                # Model selection
+                model_choice = gr.Radio(
+                    choices=["SD 1.5 + LoRA", "SD 2.1 + Finetuned UNet"],
+                    value="SD 2.1 + Finetuned UNet",
+                    label="Model Selection"
+                )
+
+                floor_plan_type = gr.Dropdown(
+                    choices=["Residential", "Apartment", "Studio", "Office", "Commercial", "Retail", "Restaurant"],
+                    value="Residential",
+                    label="Floor Plan Type"
+                )
+
+                with gr.Row():
+                    num_bedrooms = gr.Slider(minimum=0, maximum=5, step=1, value=2, label="Number of Bedrooms")
+                    num_bathrooms = gr.Slider(minimum=1, maximum=4, step=1, value=1, label="Number of Bathrooms")
+
+                additional_rooms = gr.Dropdown(
+                    choices=[
+                        "kitchen and living room",
+                        "kitchen, dining and living room",
+                        "kitchen, home office and living room",
+                        "open-concept kitchen and living area",
+                        "kitchen, laundry room and living room"
+                    ],
+                    multiselect=False,
+                    value="kitchen and living room",
+                    label="Additional Rooms"
+                )
+
+                custom_prompt = gr.Textbox(
+                    placeholder="E.g., with balcony, basement, garage, etc.",
+                    label="Additional Features (Optional)"
+                )
+
+                style_modifier = gr.Dropdown(
+                    choices=[
+                        "Modern",
+                        "Minimalist",
+                        "Traditional",
+                        "Open Concept",
+                        "Space Efficient",
+                        "Luxurious"
+                    ],
+                    value="Modern",
+                    label="Style"
+                )
+
+                with gr.Row():
+                    num_images = gr.Slider(minimum=1, maximum=4, step=1, value=1, label="Number of Images")
+                    width = gr.Slider(minimum=512, maximum=1024, step=128, value=768, label="Width")
+                    height = gr.Slider(minimum=512, maximum=1024, step=128, value=768, label="Height")
+
+                with gr.Row():
+                    steps = gr.Slider(minimum=20, maximum=100, step=5, value=50, label="Inference Steps")
+                    guidance_scale = gr.Slider(minimum=5.0, maximum=10.0, step=0.5, value=7.5, label="Guidance Scale")
+                    seed = gr.Slider(minimum=0, maximum=2147483647, step=1, value=42, label="Seed")
+
+                random_seed_btn = gr.Button("Random Seed")
+                generate_btn = gr.Button("Generate Floor Plan", variant="primary")
+                logout_btn = gr.Button("Logout")
+
+            with gr.Column(scale=3):
+                output_images = gr.Gallery(label="Generated Floor Plans", columns=2, height=600)
+                output_text = gr.Textbox(label="Output Message")
+                download_output = gr.File(label="Download Floor Plan (Click on an image in the gallery first)")
+                gr.Markdown("### To download: Click on an image in the gallery above, then download using the file link.")
+
+        # Hidden state to store image paths
+        image_paths = gr.State([])
+
+        # Set up button actions
+        random_seed_btn.click(lambda: int(torch.randint(0, 2147483647, (1,)).item()), outputs=seed)
+
+        generate_btn.click(
+            generate_floorplan,
+            inputs=[
+                model_choice,
+                floor_plan_type,
+                num_bedrooms,
+                num_bathrooms,
+                additional_rooms,
+                custom_prompt,
+                style_modifier,
+                num_images,
+                seed,
+                steps,
+                guidance_scale,
+                width,
+                height
+            ],
+            outputs=[output_images, output_text, image_paths]
+        )
+
+        # Set up gallery selection to enable download
+        output_images.select(
+            download_image,
+            inputs=[],
+            outputs=[download_output]
+        )
+
+        # Example configurations
+        gr.Examples(
+            examples=[
+                ["SD 2.1 + Finetuned UNet", "Residential", 3, 2, "kitchen, dining and living room", "with basement, garage", "Modern", 1, 42, 50, 7.5, 768, 768],
+                ["SD 1.5 + LoRA", "Apartment", 2, 1, "open-concept kitchen and living area", "with balcony", "Minimalist", 1, 123, 40, 8.0, 768, 768],
+                ["SD 2.1 + Finetuned UNet", "Office", 0, 2, "kitchen and living room", "with conference room, reception area", "Open Concept", 1, 456, 60, 7.0, 768, 768],
+                ["SD 1.5 + LoRA", "Studio", 1, 1, "kitchen and living room", "with workspace", "Space Efficient", 1, 789, 45, 8.5, 768, 768]
+            ],
+            inputs=[
+                model_choice,
+                floor_plan_type,
+                num_bedrooms,
+                num_bathrooms,
+                additional_rooms,
+                custom_prompt,
+                style_modifier,
+                num_images,
+                seed,
+                steps,
+                guidance_scale,
+                width,
+                height
+            ]
+        )
+
+        gr.Markdown("""
+        ## Model Comparison
+
+        **SD 1.5 + LoRA**: Uses Stable Diffusion 1.5 with specialized LoRA weights for floor plans. Generally produces cleaner floor plans with consistent room labeling.
+
+        **SD 2.1 + Finetuned UNet**: Uses Stable Diffusion 2.1 with a fully fine-tuned UNet model specifically for floor plans. Usually produces more detailed and precise architectural layouts.
+
+        ## Tips for Better Results
+        - **Inference Steps**: Higher values (40-80) produce more detailed floor plans but take longer
+        - **Guidance Scale**: 7-8 usually works well for floor plans
+        - **Style**: Try different style modifiers to get varied results
+        - **Seed**: Use the same seed to recreate a specific floor plan
+        """)
+
+        return interface, logout_btn
+
+# Run the app with authentication
+def create_app():
+    # Initialize user database
+    initialize_user_db()
+
+    # Create a simpler approach using a flag to track authentication
+    with gr.Blocks(title="Architech AI") as app:
+        is_authenticated = gr.State(False)
+        current_username = gr.State("")
+
+        # Login components
+        with gr.Group(visible=True) as login_group:
+            gr.Markdown("# Architech AI")
+
+            with gr.Tabs() as login_tabs:
+                with gr.TabItem("Login"):
+                    username_input = gr.Textbox(label="Username")
+                    password_input = gr.Textbox(label="Password", type="password")
+                    login_button = gr.Button("Login")
+                    login_message = gr.Textbox(label="Status", interactive=False)
+
+                    # Forgot password section
+                    with gr.Accordion("Forgot Password?", open=False):
+                        gr.Markdown("### Password Recovery")
+
+                        # Step 1: Enter username and get security question
+                        with gr.Group() as forgot_step1:
+                            forgot_username = gr.Textbox(label="Username")
+                            get_question_button = gr.Button("Get Security Question")
+                            security_question_display = gr.Textbox(label="Security Question", interactive=False)
+
+                        # Step 2: Answer security question
+                        with gr.Group(visible=False) as forgot_step2:
+                            security_answer_input = gr.Textbox(label="Your Answer")
+                            verify_answer_button = gr.Button("Verify Answer")
+                            security_answer_message = gr.Textbox(label="Status", interactive=False)
+
+                        # Step 3: Set new password
+                        with gr.Group(visible=False) as forgot_step3:
+                            new_password_input = gr.Textbox(label="New Password", type="password")
+                            confirm_new_password = gr.Textbox(label="Confirm New Password", type="password")
+                            reset_password_button = gr.Button("Reset Password")
+                            reset_password_message = gr.Textbox(label="Status", interactive=False)
+
+                with gr.TabItem("Register"):
+                    gr.Markdown("### Register New User")
+                    new_username = gr.Textbox(label="New Username")
+                    new_password = gr.Textbox(label="New Password", type="password")
+                    confirm_password = gr.Textbox(label="Confirm Password", type="password")
+
+                    # Add security question for new registrations
+                    security_question_input = gr.Dropdown(
+                        choices=[
+                            "What is your favorite color?",
+                            "What was your first pet's name?",
+                            "What city were you born in?",
+                            "What is your mother's maiden name?",
+                            "What high school did you attend?"
+                        ],
+                        value="What is your favorite color?",
+                        label="Security Question"
+                    )
+                    security_answer = gr.Textbox(label="Security Answer")
+
+                    register_button = gr.Button("Register")
+                    register_message = gr.Textbox(label="Status", interactive=False)
+
+        # Floor plan generator components
+        with gr.Group(visible=False) as generator_group:
+            # Create the floor plan generator interface and get the logout button
+            interface, logout_button = create_floor_plan_interface()
+
+            # User info display
+            with gr.Row():
+                user_info = gr.Textbox(label="User Info", interactive=False)
+
+        # Function to handle login authentication
+        def login_fn(username, password):
+            auth_status, message = authenticate(username, password)
+            if auth_status:
+                # Extract just the username from the welcome message
+                username = message.replace("Welcome, ", "").replace("!", "")
+                return True, message, username
+            else:
+                return False, message, ""
+
+        # Function to handle successful login and redirect
+        def on_login_success(auth_status, message, username):
+            if auth_status:
+                return {
+                    login_group: gr.update(visible=False),
+                    generator_group: gr.update(visible=True),
+                    user_info: f"Logged in as: {username}",
+                    current_username: username,
+                    is_authenticated: True
+                }
+            else:
+                return {
+                    login_message: message,
+                    is_authenticated: False
+                }
+
+        # Function to handle registration validation and execution
+        def validate_and_register(new_user, new_pwd, confirm_pwd, sec_question, sec_answer):
+            if not new_user or not new_pwd or not sec_answer:
+                return False, "All fields are required", ""
+
+            if new_pwd != confirm_pwd:
+                return False, "Passwords do not match", ""
+
+            success, message = register_user(new_user, new_pwd, sec_question, sec_answer)
+            return success, message, new_user if success else ""
+
+        # Function to handle registration result
+        def on_register_result(success, message, username):
+            if success:
+                # Automatically login after successful registration
+                return {
+                    login_group: gr.update(visible=False),
+                    generator_group: gr.update(visible=True),
+                    user_info: f"Logged in as: {username}",
+                    current_username: username,
+                    is_authenticated: True,
+                    register_message: message
+                }
+            else:
+                return {
+                    register_message: message,
+                    is_authenticated: False
+                }
+
+        # Function to handle logout
+        def on_logout():
+            return {
+                login_group: gr.update(visible=True),
+                generator_group: gr.update(visible=False),
+                username_input: "",
+                password_input: "",
+                login_message: "Logged out successfully",
+                current_username: "",
+                is_authenticated: False
+            }
+
+        # Functions for forgot password flow
+        def get_user_security_question(username):
+            if not username:
+                return "Please enter a username", gr.update(visible=True), gr.update(visible=False), gr.update(visible=False)
+
+            question, message = get_security_question(username)
+            if question:
+                return question, gr.update(visible=True), gr.update(visible=True), gr.update(visible=False)
+            else:
+                return message, gr.update(visible=True), gr.update(visible=False), gr.update(visible=False)
+
+        def verify_security_answer(username, answer):
+            if not answer:
+                return "Please enter your answer", gr.update(visible=False)
+
+            verified, message = check_security_answer(username, answer)
+            if verified:
+                return message, gr.update(visible=True)
+            else:
+                return message, gr.update(visible=False)
+
+        def do_reset_password(username, new_pwd, confirm_pwd):
+            if not new_pwd or not confirm_pwd:
+                return "Please enter and confirm your new password"
+
+            if new_pwd != confirm_pwd:
+                return "Passwords do not match"
+
+            success, message = reset_password(username, new_pwd)
+            if success:
+                return f"{message}. You can now login with your new password."
+            else:
+                return message
+
+        # Connect login button
+        login_button.click(
+            login_fn,
+            inputs=[username_input, password_input],
+            outputs=[is_authenticated, login_message, current_username]
+        ).then(
+            on_login_success,
+            inputs=[is_authenticated, login_message, current_username],
+            outputs=[login_group, generator_group, user_info, current_username, is_authenticated]
+        )
+
+        # Connect register button with security question
+        register_button.click(
+            validate_and_register,
+            inputs=[new_username, new_password, confirm_password, security_question_input, security_answer],
+            outputs=[is_authenticated, register_message, current_username]
+        ).then(
+            on_register_result,
+            inputs=[is_authenticated, register_message, current_username],
+            outputs=[login_group, generator_group, user_info, current_username, is_authenticated, register_message]
+        )
+
+        # Connect logout button
+        logout_button.click(
+            on_logout,
+            inputs=[],
+            outputs=[login_group, generator_group, username_input, password_input, login_message, current_username, is_authenticated]
+        )
+
+        # Connect forgot password buttons
+        get_question_button.click(
+            get_user_security_question,
+            inputs=[forgot_username],
+            outputs=[security_question_display, forgot_step1, forgot_step2, forgot_step3]
+        )
+
+        verify_answer_button.click(
+            verify_security_answer,
+            inputs=[forgot_username, security_answer_input],
+            outputs=[security_answer_message, forgot_step3]
+        )
+
+        reset_password_button.click(
+            do_reset_password,
+            inputs=[forgot_username, new_password_input, confirm_new_password],
+            outputs=[reset_password_message]
+        )
+
+    return app
+
+# Run the app
+if __name__ == "__main__":
+    # Create and launch the interface with authentication
+    demo = create_app()
+    demo.launch(share=True, debug=True)
